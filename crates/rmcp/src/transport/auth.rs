@@ -255,6 +255,25 @@ impl StoredCredentials {
     }
 }
 
+/// An owned synchronization guard for one OAuth refresh transaction.
+///
+/// Credential stores can wrap a file lock, an owned mutex guard, or another
+/// cross-process coordination primitive. The guard remains alive until the
+/// authorization manager has reloaded, refreshed, and saved the credentials.
+#[must_use = "dropping the guard releases refresh synchronization"]
+pub struct CredentialRefreshGuard {
+    _guard: Box<dyn Send>,
+}
+
+impl CredentialRefreshGuard {
+    /// Wrap an owned guard that keeps refresh coordination active until dropped.
+    pub fn new(guard: impl Send + 'static) -> Self {
+        Self {
+            _guard: Box::new(guard),
+        }
+    }
+}
+
 /// Trait for storing and retrieving OAuth2 credentials
 ///
 /// Implementations of this trait can provide custom storage backends
@@ -267,6 +286,17 @@ pub trait CredentialStore: Send + Sync {
     async fn save(&self, credentials: StoredCredentials) -> Result<(), AuthError>;
 
     async fn clear(&self) -> Result<(), AuthError>;
+
+    /// Optionally serialize a complete refresh across clients using this store.
+    ///
+    /// When a guard is returned, credentials are reloaded after it is acquired
+    /// and the guard is retained across the token request and subsequent save.
+    /// Implementations must not reacquire the same lock in `load` or `save`.
+    /// Other writers, such as login and logout flows, must use the same lock.
+    /// The default implementation does not coordinate refreshes.
+    async fn acquire_refresh_guard(&self) -> Result<Option<CredentialRefreshGuard>, AuthError> {
+        Ok(None)
+    }
 }
 
 /// In-memory credential store (default implementation)
@@ -2099,6 +2129,14 @@ impl AuthorizationManager {
         self.metadata.as_ref().and_then(|m| m.issuer.clone())
     }
 
+    /// Returns the remaining access-token lifetime, or `None` if its expiry is unknown.
+    fn remaining_token_lifetime_secs(credentials: &StoredCredentials) -> Option<u64> {
+        let expires_in = credentials.token_response.as_ref()?.expires_in()?;
+        let received_at = credentials.token_received_at?;
+        let elapsed = Self::now_epoch_secs().saturating_sub(received_at);
+        Some(expires_in.as_secs().saturating_sub(elapsed))
+    }
+
     /// Proactive refresh buffer: refresh tokens this many seconds before they expire
     /// to avoid races between token retrieval and the actual HTTP request.
     const REFRESH_BUFFER_SECS: u64 = 30;
@@ -2119,19 +2157,14 @@ impl AuthorizationManager {
             return Err(AuthError::AuthorizationRequired);
         };
 
-        if let (Some(expires_in), Some(received_at)) =
-            (creds.expires_in(), stored_creds.token_received_at)
+        if let Some(remaining) = Self::remaining_token_lifetime_secs(&stored_creds)
+            && remaining < Self::REFRESH_BUFFER_SECS
         {
-            let elapsed = Self::now_epoch_secs().saturating_sub(received_at);
-            let remaining = expires_in.as_secs().saturating_sub(elapsed);
-
-            if remaining < Self::REFRESH_BUFFER_SECS {
-                tracing::info!(
-                    remaining_secs = remaining,
-                    "Access token expired or nearly expired, refreshing."
-                );
-                return self.try_refresh_or_reauth().await;
-            }
+            tracing::info!(
+                remaining_secs = remaining,
+                "Access token expired or nearly expired, refreshing."
+            );
+            return self.try_refresh_or_reauth().await;
         }
 
         // When expiry info is unavailable (e.g., credentials stored before
@@ -2165,8 +2198,45 @@ impl AuthorizationManager {
             .as_ref()
             .ok_or_else(|| AuthError::InternalError("OAuth client not configured".to_string()))?;
 
-        let stored = self.credential_store.load().await?;
-        let stored_credentials = stored.ok_or(AuthError::AuthorizationRequired)?;
+        // Snapshot before waiting, then reload under the guard. A different,
+        // usable access token means another client already completed the
+        // refresh; a rotated refresh token alone does not.
+        let previous = self.credential_store.load().await?;
+        let refresh_guard = self.credential_store.acquire_refresh_guard().await?;
+        let coordinated_refresh = refresh_guard.is_some();
+
+        let stored_credentials = if coordinated_refresh {
+            let current = self
+                .credential_store
+                .load()
+                .await?
+                .ok_or(AuthError::AuthorizationRequired)?;
+
+            if current.client_id != oauth_client.client_id().as_str() {
+                return Err(AuthError::AuthorizationRequired);
+            }
+
+            let previous_token = previous
+                .as_ref()
+                .and_then(|credentials| credentials.token_response.as_ref());
+            if let (Some(previous), Some(token)) = (previous_token, current.token_response.as_ref())
+            {
+                let access_token_changed =
+                    previous.access_token().secret() != token.access_token().secret();
+                let access_token_is_fresh = Self::remaining_token_lifetime_secs(&current)
+                    .is_none_or(|remaining| remaining >= Self::REFRESH_BUFFER_SECS);
+
+                if access_token_changed && access_token_is_fresh {
+                    *self.current_scopes.write().await = current.granted_scopes.clone();
+                    return Ok(token.clone());
+                }
+            }
+
+            current
+        } else {
+            previous.ok_or(AuthError::AuthorizationRequired)?
+        };
+
         let current_credentials = stored_credentials
             .token_response
             .ok_or(AuthError::AuthorizationRequired)?;
@@ -2182,6 +2252,7 @@ impl AuthorizationManager {
             // RFC 8707: the resource indicator is required on token requests, including refreshes
             .add_extra_param("resource", self.oauth_resource().await);
         let mut refresh_scopes = stored_credentials.granted_scopes;
+        let authoritative_scopes = coordinated_refresh.then(|| refresh_scopes.clone());
         self.add_offline_access_if_supported(&mut refresh_scopes);
         for scope in refresh_scopes {
             refresh_request = refresh_request.add_scope(Scope::new(scope));
@@ -2208,22 +2279,28 @@ impl AuthorizationManager {
             token_result.set_refresh_token(Some(refresh_token_value));
         }
 
-        let granted_scopes: Vec<String> = match token_result.scopes() {
-            Some(scopes) => scopes.iter().map(|s| s.to_string()).collect(),
-            None => self.current_scopes.read().await.clone(),
+        let granted_scopes: Vec<String> = match (token_result.scopes(), authoritative_scopes) {
+            (Some(scopes), _) => scopes.iter().map(|s| s.to_string()).collect(),
+            (None, Some(scopes)) => scopes,
+            (None, None) => self.current_scopes.read().await.clone(),
         };
 
-        *self.current_scopes.write().await = granted_scopes.clone();
+        if !coordinated_refresh {
+            *self.current_scopes.write().await = granted_scopes.clone();
+        }
 
         let client_id = oauth_client.client_id().to_string();
         let stored = StoredCredentials {
             client_id,
             token_response: Some(token_result.clone()),
-            granted_scopes,
+            granted_scopes: granted_scopes.clone(),
             token_received_at: Some(Self::now_epoch_secs()),
             issuer: self.metadata_issuer(),
         };
         self.credential_store.save(stored).await?;
+        if coordinated_refresh {
+            *self.current_scopes.write().await = granted_scopes;
+        }
 
         Ok(token_result)
     }
@@ -3865,20 +3942,26 @@ impl OAuthState {
 mod tests {
     use std::{
         collections::{HashMap, VecDeque},
-        sync::{Arc, Mutex as StdMutex},
+        sync::{
+            Arc, Mutex as StdMutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+        time::Duration,
     };
 
-    use oauth2::{AuthType, CsrfToken, HttpResponse, PkceCodeVerifier};
+    use oauth2::{AuthType, CsrfToken, HttpResponse, PkceCodeVerifier, TokenResponse};
     use reqwest::StatusCode;
     use rstest::rstest;
+    use tokio::sync::{Mutex, Notify, OwnedMutexGuard, RwLock};
     use url::Url;
 
     use super::{
         AuthError, AuthorizationCallback, AuthorizationManager, AuthorizationMetadata,
-        AuthorizationMetadataSource, AuthorizationRequest, AuthorizationSession, CredentialStore,
-        InMemoryCredentialStore, InMemoryStateStore, OAuthClientConfig, OAuthHttpClient,
-        OAuthHttpClientError, OAuthHttpClientFuture, OAuthHttpRedirectPolicy, OAuthHttpRequest,
-        ScopeUpgradeConfig, StateStore, StoredAuthorizationState, is_https_url,
+        AuthorizationMetadataSource, AuthorizationRequest, AuthorizationSession,
+        CredentialRefreshGuard, CredentialStore, InMemoryCredentialStore, InMemoryStateStore,
+        OAuthClientConfig, OAuthHttpClient, OAuthHttpClientError, OAuthHttpClientFuture,
+        OAuthHttpRedirectPolicy, OAuthHttpRequest, ScopeUpgradeConfig, StateStore,
+        StoredAuthorizationState, is_https_url,
     };
     use crate::transport::auth::VendorExtraTokenFields;
 
@@ -8159,6 +8242,356 @@ mod tests {
             result.refresh_token().map(|t| t.secret().as_str()),
             Some("rotated-refresh-token"),
             "a rotated refresh token from the response should replace the old one"
+        );
+    }
+
+    #[derive(Clone, Default)]
+    struct CoordinatedCredentialStore {
+        credentials: Arc<RwLock<Option<StoredCredentials>>>,
+        refresh_lock: Arc<Mutex<()>>,
+        events: Arc<StdMutex<Vec<&'static str>>>,
+        loads: Arc<AtomicUsize>,
+        loaded: Arc<Notify>,
+        fail_save: Arc<AtomicBool>,
+        fail_lock: Arc<AtomicBool>,
+        replacement_on_acquire: Arc<StdMutex<Option<StoredCredentials>>>,
+    }
+
+    struct ObservedRefreshGuard {
+        _lock: OwnedMutexGuard<()>,
+        events: Arc<StdMutex<Vec<&'static str>>>,
+    }
+
+    impl Drop for ObservedRefreshGuard {
+        fn drop(&mut self) {
+            self.events.lock().unwrap().push("release");
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CredentialStore for CoordinatedCredentialStore {
+        async fn load(&self) -> Result<Option<StoredCredentials>, AuthError> {
+            self.events.lock().unwrap().push("load");
+            self.loads.fetch_add(1, Ordering::SeqCst);
+            self.loaded.notify_one();
+            Ok(self.credentials.read().await.clone())
+        }
+
+        async fn save(&self, credentials: StoredCredentials) -> Result<(), AuthError> {
+            self.events.lock().unwrap().push("save");
+            if self.fail_save.load(Ordering::SeqCst) {
+                return Err(AuthError::InternalError("durable save failed".to_string()));
+            }
+            *self.credentials.write().await = Some(credentials);
+            Ok(())
+        }
+
+        async fn clear(&self) -> Result<(), AuthError> {
+            *self.credentials.write().await = None;
+            Ok(())
+        }
+
+        async fn acquire_refresh_guard(&self) -> Result<Option<CredentialRefreshGuard>, AuthError> {
+            self.events.lock().unwrap().push("acquire");
+            if self.fail_lock.load(Ordering::SeqCst) {
+                return Err(AuthError::InternalError("refresh lock failed".to_string()));
+            }
+            let lock = Arc::clone(&self.refresh_lock).lock_owned().await;
+            self.events.lock().unwrap().push("acquired");
+            let replacement = self.replacement_on_acquire.lock().unwrap().take();
+            if let Some(credentials) = replacement {
+                *self.credentials.write().await = Some(credentials);
+            }
+            Ok(Some(CredentialRefreshGuard::new(ObservedRefreshGuard {
+                _lock: lock,
+                events: Arc::clone(&self.events),
+            })))
+        }
+    }
+
+    #[derive(Default)]
+    struct CoordinatedOAuthHttpClient {
+        expected_refresh_token: Mutex<Option<String>>,
+        requests: AtomicUsize,
+        request_started: Notify,
+        release_first_request: Notify,
+        pause_first_request: AtomicBool,
+        events: Arc<StdMutex<Vec<&'static str>>>,
+    }
+
+    impl OAuthHttpClient for CoordinatedOAuthHttpClient {
+        fn execute(&self, request: OAuthHttpRequest) -> OAuthHttpClientFuture<'_> {
+            Box::pin(async move {
+                self.events.lock().unwrap().push("provider");
+                let request_number = self.requests.fetch_add(1, Ordering::SeqCst);
+                if request_number == 0 && self.pause_first_request.load(Ordering::SeqCst) {
+                    self.request_started.notify_one();
+                    self.release_first_request.notified().await;
+                }
+
+                let refresh_token = url::form_urlencoded::parse(request.request.body())
+                    .find_map(|(name, value)| (name == "refresh_token").then(|| value.into_owned()))
+                    .unwrap();
+                let mut expected = self.expected_refresh_token.lock().await;
+                if expected.as_deref() != Some(refresh_token.as_str()) {
+                    return Ok(http_response(
+                        400,
+                        serde_json::json!({ "error": "invalid_grant" }),
+                    ));
+                }
+                *expected = Some("new-refresh".to_string());
+
+                Ok(http_response(
+                    200,
+                    serde_json::json!({
+                        "access_token": "new-access",
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                        "refresh_token": "new-refresh",
+                    }),
+                ))
+            })
+        }
+    }
+
+    fn coordinated_http_client(
+        store: &CoordinatedCredentialStore,
+        refresh_token: &str,
+    ) -> Arc<CoordinatedOAuthHttpClient> {
+        Arc::new(CoordinatedOAuthHttpClient {
+            expected_refresh_token: Mutex::new(Some(refresh_token.to_string())),
+            events: Arc::clone(&store.events),
+            ..Default::default()
+        })
+    }
+
+    async fn manager_with_coordinated_store(
+        store: CoordinatedCredentialStore,
+        client: Arc<CoordinatedOAuthHttpClient>,
+    ) -> AuthorizationManager {
+        let mut manager =
+            AuthorizationManager::new_with_oauth_http_client("http://localhost", client)
+                .await
+                .unwrap();
+        manager.set_credential_store(store);
+        manager.set_metadata(AuthorizationMetadata {
+            authorization_endpoint: "http://localhost/authorize".to_string(),
+            token_endpoint: "http://localhost/token".to_string(),
+            ..Default::default()
+        });
+        manager.configure_client(test_client_config()).unwrap();
+        *manager.current_scopes.write().await = vec!["scope-a".to_string()];
+        manager
+    }
+
+    fn coordinated_credentials(access_token: &str, refresh_token: &str) -> StoredCredentials {
+        StoredCredentials::new(
+            "my-client".to_string(),
+            Some(make_token_response_with_refresh(
+                access_token,
+                refresh_token,
+            )),
+            vec!["scope-a".to_string()],
+            Some(AuthorizationManager::now_epoch_secs()),
+        )
+    }
+
+    #[tokio::test]
+    async fn refresh_guard_spans_authoritative_reload_exchange_and_save() {
+        let store = CoordinatedCredentialStore::default();
+        *store.credentials.write().await =
+            Some(coordinated_credentials("old-access", "old-refresh"));
+        let client = coordinated_http_client(&store, "old-refresh");
+        let manager = manager_with_coordinated_store(store.clone(), client).await;
+
+        let response = manager.refresh_token().await.unwrap();
+
+        assert_eq!(
+            (
+                response.access_token().secret().as_str(),
+                response
+                    .refresh_token()
+                    .map(|token| token.secret().as_str()),
+                store.events.lock().unwrap().clone(),
+            ),
+            (
+                "new-access",
+                Some("new-refresh"),
+                vec![
+                    "load", "acquire", "acquired", "load", "provider", "save", "release"
+                ],
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn simultaneous_refreshes_share_a_single_rotating_token_exchange() {
+        let store = CoordinatedCredentialStore::default();
+        *store.credentials.write().await =
+            Some(coordinated_credentials("old-access", "old-refresh"));
+        let client = coordinated_http_client(&store, "old-refresh");
+        client.pause_first_request.store(true, Ordering::SeqCst);
+        let first_manager =
+            manager_with_coordinated_store(store.clone(), Arc::clone(&client)).await;
+        let second_manager =
+            manager_with_coordinated_store(store.clone(), Arc::clone(&client)).await;
+
+        let first = tokio::spawn(async move { first_manager.refresh_token().await });
+        tokio::time::timeout(Duration::from_secs(5), client.request_started.notified())
+            .await
+            .expect("first refresh should reach the token endpoint");
+
+        let loads_before_second = store.loads.load(Ordering::SeqCst);
+        let second = tokio::spawn(async move { second_manager.refresh_token().await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while store.loads.load(Ordering::SeqCst) == loads_before_second {
+                store.loaded.notified().await;
+            }
+        })
+        .await
+        .expect("second refresh should read the previous credentials");
+        client.release_first_request.notify_one();
+
+        let (first_result, second_result) = tokio::join!(first, second);
+        let first_token = first_result
+            .expect("first refresh task should finish")
+            .expect("first refresh should exchange the original refresh token");
+        let second_token = second_result
+            .expect("second refresh task should finish")
+            .expect("second refresh should adopt the token saved by the first task");
+
+        assert_eq!(
+            (
+                first_token.access_token().secret().as_str(),
+                second_token.access_token().secret().as_str(),
+                client.requests.load(Ordering::SeqCst),
+            ),
+            ("new-access", "new-access", 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_uses_rotated_token_when_access_token_has_not_changed() {
+        let store = CoordinatedCredentialStore::default();
+        *store.credentials.write().await =
+            Some(coordinated_credentials("rejected-access", "old-refresh"));
+        let mut latest = coordinated_credentials("rejected-access", "rotated-refresh");
+        latest.granted_scopes = vec!["authoritative-scope".to_string()];
+        *store.replacement_on_acquire.lock().unwrap() = Some(latest);
+        let client = coordinated_http_client(&store, "rotated-refresh");
+        let manager = manager_with_coordinated_store(store.clone(), Arc::clone(&client)).await;
+
+        let response = manager.refresh_token().await.unwrap();
+        let stored = store.credentials.read().await.clone().unwrap();
+
+        assert_eq!(
+            (
+                response.access_token().secret().as_str(),
+                client.requests.load(Ordering::SeqCst),
+                stored.granted_scopes,
+                manager.get_current_scopes().await,
+            ),
+            (
+                "new-access",
+                1,
+                vec!["authoritative-scope".to_string()],
+                vec!["authoritative-scope".to_string()],
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_cross_process_winner_is_refreshed_instead_of_adopted() {
+        let store = CoordinatedCredentialStore::default();
+        *store.credentials.write().await =
+            Some(coordinated_credentials("old-access", "old-refresh"));
+        let mut latest = coordinated_credentials("expired-access", "rotated-refresh");
+        latest.token_received_at = Some(AuthorizationManager::now_epoch_secs() - 3600);
+        *store.replacement_on_acquire.lock().unwrap() = Some(latest);
+        let client = coordinated_http_client(&store, "rotated-refresh");
+        let manager = manager_with_coordinated_store(store, Arc::clone(&client)).await;
+
+        let response = manager.refresh_token().await.unwrap();
+
+        assert_eq!(
+            (
+                response.access_token().secret().as_str(),
+                client.requests.load(Ordering::SeqCst),
+            ),
+            ("new-access", 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_rejects_credentials_replaced_by_another_oauth_client() {
+        let store = CoordinatedCredentialStore::default();
+        *store.credentials.write().await =
+            Some(coordinated_credentials("old-access", "old-refresh"));
+        let mut latest = coordinated_credentials("new-access", "new-refresh");
+        latest.client_id = "replacement-client".to_string();
+        *store.replacement_on_acquire.lock().unwrap() = Some(latest);
+        let client = coordinated_http_client(&store, "old-refresh");
+        let manager = manager_with_coordinated_store(store, Arc::clone(&client)).await;
+
+        let error = manager.refresh_token().await.unwrap_err();
+
+        assert!(matches!(error, AuthError::AuthorizationRequired));
+        assert_eq!(client.requests.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn refresh_guard_is_released_after_durable_save_fails() {
+        let store = CoordinatedCredentialStore::default();
+        let mut stored_credentials = coordinated_credentials("old-access", "old-refresh");
+        stored_credentials.granted_scopes = vec!["updated-scope".to_string()];
+        *store.credentials.write().await = Some(stored_credentials);
+        store.fail_save.store(true, Ordering::SeqCst);
+        let client = coordinated_http_client(&store, "old-refresh");
+        let manager = manager_with_coordinated_store(store.clone(), client).await;
+
+        let error = manager.refresh_token().await.unwrap_err();
+
+        assert!(matches!(error, AuthError::InternalError(_)));
+        assert_eq!(
+            (
+                store
+                    .credentials
+                    .read()
+                    .await
+                    .as_ref()
+                    .and_then(|stored| stored.token_response.as_ref())
+                    .map(|token| token.access_token().secret().clone()),
+                manager.get_current_scopes().await,
+                store.events.lock().unwrap().clone(),
+            ),
+            (
+                Some("old-access".to_string()),
+                vec!["scope-a".to_string()],
+                vec![
+                    "load", "acquire", "acquired", "load", "provider", "save", "release"
+                ],
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_guard_acquisition_failure_prevents_token_exchange() {
+        let store = CoordinatedCredentialStore::default();
+        *store.credentials.write().await =
+            Some(coordinated_credentials("old-access", "old-refresh"));
+        store.fail_lock.store(true, Ordering::SeqCst);
+        let client = coordinated_http_client(&store, "old-refresh");
+        let manager = manager_with_coordinated_store(store.clone(), Arc::clone(&client)).await;
+
+        let error = manager.refresh_token().await.unwrap_err();
+
+        assert!(matches!(error, AuthError::InternalError(_)));
+        assert_eq!(
+            (
+                client.requests.load(Ordering::SeqCst),
+                store.events.lock().unwrap().clone(),
+            ),
+            (0, vec!["load", "acquire"])
         );
     }
 }
