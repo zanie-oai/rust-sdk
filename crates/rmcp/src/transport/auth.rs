@@ -28,6 +28,13 @@ use tracing::{debug, warn};
 
 use crate::transport::common::http_header::HEADER_MCP_PROTOCOL_VERSION;
 
+mod refresh_transaction;
+
+pub use refresh_transaction::{
+    OAuthRefreshCoordinator, OAuthRefreshCredentialsFuture, OAuthRefreshPersistenceFuture,
+    OAuthRefreshTransaction, OAuthRefreshTransactionFuture,
+};
+
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
 const MAX_OAUTH_DISCOVERY_REDIRECTS: usize = 10;
@@ -1020,6 +1027,7 @@ pub struct AuthorizationManager {
     metadata: Option<AuthorizationMetadata>,
     oauth_client: Option<OAuthClient>,
     credential_store: Arc<dyn CredentialStore>,
+    refresh_coordinator: Option<Arc<dyn OAuthRefreshCoordinator>>,
     state_store: Arc<dyn StateStore>,
     base_url: Url,
     current_scopes: RwLock<Vec<String>>,
@@ -1271,6 +1279,7 @@ impl AuthorizationManager {
             metadata: None,
             oauth_client: None,
             credential_store: Arc::new(InMemoryCredentialStore::new()),
+            refresh_coordinator: None,
             state_store: Arc::new(InMemoryStateStore::new()),
             base_url,
             current_scopes: RwLock::new(Vec::new()),
@@ -1309,6 +1318,14 @@ impl AuthorizationManager {
     /// This should be called before any operations that need credentials.
     pub fn set_credential_store<S: CredentialStore + 'static>(&mut self, store: S) {
         self.credential_store = Arc::new(store);
+    }
+
+    /// Coordinate authoritative reread and durable persistence around every token refresh.
+    ///
+    /// The coordinator also applies to refreshes initiated internally by background transport
+    /// reconnects and HTTP authentication challenges.
+    pub fn set_refresh_coordinator(&mut self, coordinator: Arc<dyn OAuthRefreshCoordinator>) {
+        self.refresh_coordinator = Some(coordinator);
     }
 
     /// Set a custom state store for OAuth2 authorization flow state
@@ -2165,8 +2182,43 @@ impl AuthorizationManager {
             .as_ref()
             .ok_or_else(|| AuthError::InternalError("OAuth client not configured".to_string()))?;
 
-        let stored = self.credential_store.load().await?;
+        let previous = self.credential_store.load().await?;
+        let mut transaction = match &self.refresh_coordinator {
+            Some(coordinator) => Some(coordinator.begin_refresh().await?),
+            None => None,
+        };
+        let stored = match transaction.as_mut() {
+            Some(transaction) => transaction.load_credentials().await?,
+            None => previous.clone(),
+        };
         let stored_credentials = stored.ok_or(AuthError::AuthorizationRequired)?;
+
+        if transaction.is_some()
+            && let Some(previous) = previous
+                .as_ref()
+                .and_then(|stored| stored.token_response.as_ref())
+            && let Some(authoritative) = stored_credentials.token_response.as_ref()
+            && previous.access_token().secret() != authoritative.access_token().secret()
+        {
+            let is_fresh = match (
+                authoritative.expires_in(),
+                stored_credentials.token_received_at,
+            ) {
+                (Some(expires_in), Some(received_at)) => {
+                    let elapsed = Self::now_epoch_secs().saturating_sub(received_at);
+                    expires_in.as_secs().saturating_sub(elapsed) >= Self::REFRESH_BUFFER_SECS
+                }
+                _ => true,
+            };
+
+            if is_fresh {
+                let adopted = authoritative.clone();
+                *self.current_scopes.write().await = stored_credentials.granted_scopes.clone();
+                self.credential_store.save(stored_credentials).await?;
+                return Ok(adopted);
+            }
+        }
+
         let current_credentials = stored_credentials
             .token_response
             .ok_or(AuthError::AuthorizationRequired)?;
@@ -2181,7 +2233,8 @@ impl AuthorizationManager {
             .exchange_refresh_token(&refresh_token_value)
             // RFC 8707: the resource indicator is required on token requests, including refreshes
             .add_extra_param("resource", self.base_url.to_string());
-        let mut refresh_scopes = stored_credentials.granted_scopes;
+        let authoritative_scopes = stored_credentials.granted_scopes;
+        let mut refresh_scopes = authoritative_scopes.clone();
         self.add_offline_access_if_supported(&mut refresh_scopes);
         for scope in refresh_scopes {
             refresh_request = refresh_request.add_scope(Scope::new(scope));
@@ -2210,8 +2263,19 @@ impl AuthorizationManager {
 
         let granted_scopes: Vec<String> = match token_result.scopes() {
             Some(scopes) => scopes.iter().map(|s| s.to_string()).collect(),
-            None => self.current_scopes.read().await.clone(),
+            None => {
+                if transaction.is_some() {
+                    authoritative_scopes
+                } else {
+                    self.current_scopes.read().await.clone()
+                }
+            }
         };
+        if transaction.is_some() && token_result.scopes().is_none() && !granted_scopes.is_empty() {
+            token_result.set_scopes(Some(
+                granted_scopes.iter().cloned().map(Scope::new).collect(),
+            ));
+        }
 
         *self.current_scopes.write().await = granted_scopes.clone();
 
@@ -2223,6 +2287,9 @@ impl AuthorizationManager {
             token_received_at: Some(Self::now_epoch_secs()),
             issuer: self.metadata_issuer(),
         };
+        if let Some(transaction) = transaction.as_mut() {
+            transaction.persist_credentials(stored.clone()).await?;
+        }
         self.credential_store.save(stored).await?;
 
         Ok(token_result)
